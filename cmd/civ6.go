@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/clbx/juicebot/util"
@@ -32,6 +33,11 @@ type Civ6Payload struct {
 // segment doesn't match the configured secret are rejected with 404.
 func Civ6WebhookHandler(s *discordgo.Session, db *sql.DB, config *util.JuiceBotConfig) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// Log every inbound request so we can confirm Civ is reaching the endpoint.
+		// Note: the URL path contains the secret, so we deliberately do not log it.
+		log.Printf("civ6 webhook: received %s request from %s (user-agent: %q)",
+			r.Method, ClientIP(r), r.UserAgent())
+
 		// Authenticate via the secret embedded in the URL path.
 		secret := r.PathValue("secret")
 		if config.Civ6.WebhookSecret == "" ||
@@ -46,6 +52,9 @@ func Civ6WebhookHandler(s *discordgo.Session, db *sql.DB, config *util.JuiceBotC
 			http.Error(w, "failed to read body", http.StatusBadRequest)
 			return
 		}
+
+		// Debugging: log the raw body of every authenticated request.
+		log.Printf("civ6 webhook: request body: %s", string(body))
 
 		var payload Civ6Payload
 		turnNumber := 0
@@ -72,13 +81,21 @@ func Civ6WebhookHandler(s *discordgo.Session, db *sql.DB, config *util.JuiceBotC
 		gameName := *payload.Value1
 		playerName := *payload.Value2
 
-		if err := util.AddCivTurn(db, util.CivTurnEntry{
+		inserted, err := util.AddCivTurn(db, util.CivTurnEntry{
 			GameName:   gameName,
 			PlayerName: playerName,
 			TurnNumber: turnNumber,
-		}); err != nil {
-			log.Printf("civ6 webhook: failed to log turn: %v", err)
-			// Still announce even if the DB write failed.
+		})
+		if err != nil {
+			// Fail open: if we can't reach the DB we'd rather risk a duplicate
+			// announcement than silently drop a turn notification.
+			log.Printf("civ6 webhook: failed to log turn, announcing anyway: %v", err)
+		} else if !inserted {
+			// Duplicate delivery of a turn we've already announced: skip Discord.
+			log.Printf("civ6 webhook: duplicate turn (game=%q player=%q turn=%d), skipping announcement",
+				gameName, playerName, turnNumber)
+			w.WriteHeader(http.StatusOK)
+			return
 		}
 
 		// Build the announcement, pinging the mapped Discord user if we know them.
@@ -103,4 +120,24 @@ func Civ6WebhookHandler(s *discordgo.Session, db *sql.DB, config *util.JuiceBotC
 
 		w.WriteHeader(http.StatusOK)
 	}
+}
+
+// ClientIP returns the originating client address, preferring the
+// X-Forwarded-For / X-Real-IP headers set by a reverse proxy or ingress
+// controller over r.RemoteAddr (which is only the immediate peer, e.g. the
+// load balancer). These headers are client-supplied and can be spoofed, so
+// this is for diagnostics only, not access control.
+func ClientIP(r *http.Request) string {
+	// X-Forwarded-For is a comma-separated list "client, proxy1, proxy2";
+	// the first entry is the original client.
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if first, _, found := strings.Cut(xff, ","); found {
+			return strings.TrimSpace(first)
+		}
+		return strings.TrimSpace(xff)
+	}
+	if xrip := r.Header.Get("X-Real-IP"); xrip != "" {
+		return strings.TrimSpace(xrip)
+	}
+	return r.RemoteAddr
 }

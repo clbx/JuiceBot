@@ -90,6 +90,8 @@ var (
 		cmd.DogCommand,
 		cmd.ServersCommand,
 		cmd.NameHistoryCommand,
+		cmd.CivStatsCommand,
+		cmd.WhosTurnCommand,
 	}
 
 	// Add commands here.
@@ -105,6 +107,12 @@ var (
 		},
 		"namehistory": func(s *discordgo.Session, i *discordgo.InteractionCreate) {
 			cmd.NameHistoryAction(s, i, &config, db)
+		},
+		"civstats": func(s *discordgo.Session, i *discordgo.InteractionCreate) {
+			cmd.CivStatsAction(s, i, &config, db)
+		},
+		"whosturn": func(s *discordgo.Session, i *discordgo.InteractionCreate) {
+			cmd.WhosTurnAction(s, i, &config, db)
 		},
 	}
 )
@@ -160,6 +168,19 @@ func main() {
 	go func() {
 		mux := http.NewServeMux()
 		mux.HandleFunc("POST /civ6/webhook/{secret}", cmd.Civ6WebhookHandler(s, db, &config))
+		// Catch-all so any request that doesn't match the webhook route (wrong
+		// method or path) is still logged — helps confirm whether Civ is
+		// reaching the server at all. The specific route above takes precedence.
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			log.Printf("webhook server: unmatched %s request for %s from %s (user-agent: %q)",
+				r.Method, r.URL.Path, cmd.ClientIP(r), r.UserAgent())
+			// Diagnostic: show whether the proxy/ingress is forwarding the
+			// originating IP at all. If these are empty, ClientIP has nothing
+			// to work with and the fix is in the ingress config, not here.
+			log.Printf("webhook server: forwarding headers: X-Forwarded-For=%q X-Real-IP=%q RemoteAddr=%q",
+				r.Header.Get("X-Forwarded-For"), r.Header.Get("X-Real-IP"), r.RemoteAddr)
+			http.NotFound(w, r)
+		})
 		addr := config.Civ6.ListenAddress
 		if addr == "" {
 			addr = ":8080"
