@@ -47,13 +47,25 @@ func init() {
 		log.Printf("Postgres URI Loaded")
 	}
 
+	// Logged at boot only so a missing key is obvious in the pod logs; the
+	// value itself is read where it's used and never stored on the config.
+	if os.Getenv("STEAM_API_KEY") != "" {
+		log.Printf("Steam API key loaded from Environment Variable")
+	} else {
+		log.Printf("STEAM_API_KEY is not set, Steam lookups are disabled")
+	}
+
 	//init db
 	var err error
 	db, err = sql.Open("pgx", postgresConfigEnv)
 	if err != nil {
 		log.Fatalf("Failed to connect to database, %W", err)
 	}
-	util.InitDB(db)
+	// A failed migration must be fatal. Carrying on would surface later as a
+	// confusing "relation does not exist" on the first query instead.
+	if err := util.InitDB(db); err != nil {
+		log.Fatalf("Failed to initialize database: %v", err)
+	}
 
 	flag.Parse()
 }
@@ -65,7 +77,11 @@ func init() {
 		log.Fatalf("Invalid bot parameters: %v", err)
 	}
 
-	s.Identify.Intents = discordgo.IntentsGuildMembers | discordgo.IntentsGuilds | discordgo.IntentsGuildMessages | discordgo.IntentsMessageContent
+	// IntentsGuildVoiceStates is what populates Guild.VoiceStates, which
+	// /whatareweplaying needs to see who is sitting in a voice channel. Without
+	// it the gateway sends no voice state at all and the lookup comes back empty
+	// rather than failing, so it's a silent wrong answer if this is dropped.
+	s.Identify.Intents = discordgo.IntentsGuildMembers | discordgo.IntentsGuilds | discordgo.IntentsGuildMessages | discordgo.IntentsMessageContent | discordgo.IntentsGuildVoiceStates
 	s.State.TrackMembers = true
 
 	config = *util.NewJuiceBotConfig(*ConfigPath)
@@ -92,6 +108,7 @@ var (
 		cmd.NameHistoryCommand,
 		cmd.CivStatsCommand,
 		cmd.WhosTurnCommand,
+		cmd.WhatArePlayingCommand,
 	}
 
 	// Add commands here.
@@ -113,6 +130,9 @@ var (
 		},
 		"whosturn": func(s *discordgo.Session, i *discordgo.InteractionCreate) {
 			cmd.WhosTurnAction(s, i, &config, db)
+		},
+		"whatareweplaying": func(s *discordgo.Session, i *discordgo.InteractionCreate) {
+			cmd.WhatArePlayingAction(s, i, &config, db)
 		},
 	}
 )

@@ -13,6 +13,13 @@ games:
   channels:
   - guildid: <guild_id>
     channelid: <channel_id>
+steam:
+  # The API key is NOT configured here — it is read from the STEAM_API_KEY
+  # environment variable only, so it can't be committed with this file.
+  # Get one at https://steamcommunity.com/dev/apikey
+  #
+  # How long a cached Steam library stays fresh. Defaults to 24 when unset.
+  libraryTTLHours: 24
 civ6:
   guildid: <guild_id>
   channelid: <channel_id>
@@ -20,3 +27,9 @@ civ6:
   listenAddress: ":8080"
   players:
     <civ_player_name>: <discord_user_id>
+  # Optional allowlist of game names to announce turns for. Comment it out (or
+  # leave it empty) to announce every game that hits the webhook. Turns are
+  # recorded for every game regardless, so /whosturn and /civstats still see
+  # the games left out here. Matching ignores case and surrounding whitespace.
+  announceGames:
+  - <civ_game_name>

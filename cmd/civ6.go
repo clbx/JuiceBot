@@ -98,6 +98,15 @@ func Civ6WebhookHandler(s *discordgo.Session, db *sql.DB, config *util.JuiceBotC
 			return
 		}
 
+		// An allowlist, when configured, keeps a shared webhook endpoint from
+		// announcing games this deployment doesn't care about. The turn is
+		// already logged above, so /whosturn and /civstats still see it.
+		if !civ6GameAnnounced(config, gameName) {
+			log.Printf("civ6 webhook: game %q is not in announceGames, skipping announcement", gameName)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+
 		// Build the announcement, pinging the mapped Discord user if we know them.
 		var allowedMentions *discordgo.MessageAllowedMentions
 		playerRef := playerName
@@ -120,6 +129,25 @@ func Civ6WebhookHandler(s *discordgo.Session, db *sql.DB, config *util.JuiceBotC
 
 		w.WriteHeader(http.StatusOK)
 	}
+}
+
+// civ6GameAnnounced reports whether turns in gameName should be announced in
+// Discord. With no announceGames configured every game is announced; otherwise
+// only the listed ones are. Names are compared case-insensitively and ignoring
+// surrounding whitespace, since they're typed by hand into both the Civ game
+// setup and the config file.
+func civ6GameAnnounced(config *util.JuiceBotConfig, gameName string) bool {
+	if len(config.Civ6.AnnounceGames) == 0 {
+		return true
+	}
+
+	for _, allowed := range config.Civ6.AnnounceGames {
+		if strings.EqualFold(strings.TrimSpace(allowed), strings.TrimSpace(gameName)) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // ClientIP returns the originating client address, preferring the

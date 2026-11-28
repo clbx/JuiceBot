@@ -298,18 +298,5 @@ func truncate(s string, max int) string {
 	return s
 }
 
-// respond replies to a slash command with plain text. Mentions are explicitly
-// whitelisted to nothing — a zero-value MessageAllowedMentions allows none — so
-// player names echoed out of the game or the DB can never ping anyone.
-func respond(s *discordgo.Session, i *discordgo.InteractionCreate, content string) {
-	err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{
-			Content:         content,
-			AllowedMentions: &discordgo.MessageAllowedMentions{},
-		},
-	})
-	if err != nil {
-		log.Printf("failed to respond to %s interaction: %v", i.ApplicationCommandData().Name, err)
-	}
-}
+// respond and the deferred-response helpers live in respond.go, shared across
+// commands.

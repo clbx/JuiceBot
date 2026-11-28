@@ -3,6 +3,7 @@ package util
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -39,6 +40,37 @@ func InitDB(db *sql.DB) error {
 			received_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 		);`
 
+	// The Steam tables below use natural primary keys rather than the identity
+	// columns the older tables use: they're all keyed caches written with
+	// ON CONFLICT ... DO UPDATE, which needs a real constraint to conflict on.
+	createSteamAccountsTableQuery := `
+		CREATE TABLE IF NOT EXISTS steam_accounts (
+			discord_id   TEXT PRIMARY KEY,
+			steam_id     TEXT NOT NULL,
+			persona_name TEXT,
+			linked_at    TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);`
+
+	// steam_libraries tracks when each library was last pulled. It's separate
+	// from steam_owned_games because a private or genuinely empty library
+	// produces zero game rows, leaving nowhere to record that we did check — so
+	// without this table those accounts would be refetched on every comparison.
+	createSteamLibrariesTableQuery := `
+		CREATE TABLE IF NOT EXISTS steam_libraries (
+			steam_id     TEXT PRIMARY KEY,
+			game_count   INTEGER NOT NULL DEFAULT 0,
+			refreshed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);`
+
+	createSteamOwnedGamesTableQuery := `
+		CREATE TABLE IF NOT EXISTS steam_owned_games (
+			steam_id         TEXT    NOT NULL,
+			appid            BIGINT  NOT NULL,
+			name             TEXT,
+			playtime_forever INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (steam_id, appid)
+		);`
+
 	_, err := db.Exec(createGamesTableQuery)
 	if err != nil {
 		return fmt.Errorf("failed to create games table. %w", err)
@@ -67,6 +99,21 @@ func InitDB(db *sql.DB) error {
 	_, err = db.Exec(createCivTurnsDedupIndexQuery)
 	if err != nil {
 		return fmt.Errorf("failed to create civ_turns dedup index. %w", err)
+	}
+
+	_, err = db.Exec(createSteamAccountsTableQuery)
+	if err != nil {
+		return fmt.Errorf("failed to create steam_accounts table. %w", err)
+	}
+
+	_, err = db.Exec(createSteamLibrariesTableQuery)
+	if err != nil {
+		return fmt.Errorf("failed to create steam_libraries table. %w", err)
+	}
+
+	_, err = db.Exec(createSteamOwnedGamesTableQuery)
+	if err != nil {
+		return fmt.Errorf("failed to create steam_owned_games table. %w", err)
 	}
 
 	return nil
@@ -224,6 +271,211 @@ func ListCivGames(db *sql.DB) ([]string, error) {
 	}
 
 	return games, nil
+}
+
+// SteamAccount links a Discord user to the Steam account they registered.
+type SteamAccount struct {
+	DiscordID   string
+	SteamID     string
+	PersonaName string
+	LinkedAt    time.Time
+}
+
+// UpsertSteamAccount links a Steam account to a Discord user, replacing any
+// existing link for that user so re-registering just moves the link.
+func UpsertSteamAccount(db *sql.DB, account SteamAccount) error {
+	query := `
+		INSERT INTO steam_accounts (discord_id, steam_id, persona_name, linked_at)
+		VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
+		ON CONFLICT (discord_id) DO UPDATE
+			SET steam_id = EXCLUDED.steam_id,
+				persona_name = EXCLUDED.persona_name,
+				linked_at = EXCLUDED.linked_at`
+	_, err := db.Exec(query, account.DiscordID, account.SteamID, account.PersonaName)
+	if err != nil {
+		return fmt.Errorf("failed to write steam account link to the DB. %w", err)
+	}
+	return nil
+}
+
+// GetSteamAccount returns the Steam account linked to a Discord user, or
+// (nil, nil) when that user hasn't registered one.
+func GetSteamAccount(db *sql.DB, discordID string) (*SteamAccount, error) {
+	query := `
+		SELECT discord_id, steam_id, COALESCE(persona_name, ''), linked_at
+		FROM steam_accounts
+		WHERE discord_id = $1`
+	var account SteamAccount
+	err := db.QueryRow(query, discordID).Scan(&account.DiscordID, &account.SteamID, &account.PersonaName, &account.LinkedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to query steam account. %w", err)
+	}
+	return &account, nil
+}
+
+// GetSteamAccounts returns the links for whichever of the given Discord users
+// have registered one. Users without a link are simply absent from the result,
+// so the caller compares lengths to find them. The IDs are passed as one
+// comma-joined string because this driver won't encode a Go slice as an array
+// parameter; string_to_array unpacks it server-side.
+func GetSteamAccounts(db *sql.DB, discordIDs []string) ([]SteamAccount, error) {
+	if len(discordIDs) == 0 {
+		return nil, nil
+	}
+	query := `
+		SELECT discord_id, steam_id, COALESCE(persona_name, ''), linked_at
+		FROM steam_accounts
+		WHERE discord_id = ANY(string_to_array($1, ','))`
+	rows, err := db.Query(query, strings.Join(discordIDs, ","))
+	if err != nil {
+		return nil, fmt.Errorf("failed to query steam accounts. %w", err)
+	}
+	defer rows.Close()
+
+	var accounts []SteamAccount
+	for rows.Next() {
+		var account SteamAccount
+		if err := rows.Scan(&account.DiscordID, &account.SteamID, &account.PersonaName, &account.LinkedAt); err != nil {
+			return nil, fmt.Errorf("failed to scan steam account row. %w", err)
+		}
+		accounts = append(accounts, account)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read steam account rows. %w", err)
+	}
+
+	return accounts, nil
+}
+
+// DeleteSteamAccount removes a user's Steam link, reporting whether there was
+// one to remove so the caller can tell "unlinked" from "wasn't linked".
+func DeleteSteamAccount(db *sql.DB, discordID string) (bool, error) {
+	res, err := db.Exec(`DELETE FROM steam_accounts WHERE discord_id = $1`, discordID)
+	if err != nil {
+		return false, fmt.Errorf("failed to delete steam account link. %w", err)
+	}
+	deleted, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to read steam account delete result. %w", err)
+	}
+	return deleted > 0, nil
+}
+
+// OwnedGame is one game in a Steam library. PlaytimeForever is in minutes,
+// which is how Steam reports it.
+type OwnedGame struct {
+	AppID           int64
+	Name            string
+	PlaytimeForever int
+}
+
+// steamLibraryInsertChunk bounds how many games go into one INSERT. Each row
+// costs three parameters and Postgres caps a statement at 65535.
+const steamLibraryInsertChunk = 2000
+
+// ReplaceSteamLibrary overwrites the cached library for a Steam account and
+// stamps it as freshly fetched. The delete and the inserts run in one
+// transaction so a failure part way through can't leave a partial library
+// looking authoritative; the freshness stamp is written last, so even if the
+// transaction were dropped the worst case is a cache that looks stale.
+func ReplaceSteamLibrary(db *sql.DB, steamID string, games []OwnedGame) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin steam library transaction. %w", err)
+	}
+	// No-op once Commit has succeeded.
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`DELETE FROM steam_owned_games WHERE steam_id = $1`, steamID); err != nil {
+		return fmt.Errorf("failed to clear cached steam library. %w", err)
+	}
+
+	for start := 0; start < len(games); start += steamLibraryInsertChunk {
+		end := start + steamLibraryInsertChunk
+		if end > len(games) {
+			end = len(games)
+		}
+		chunk := games[start:end]
+
+		var query strings.Builder
+		query.WriteString(`INSERT INTO steam_owned_games (steam_id, appid, name, playtime_forever) VALUES `)
+		args := make([]any, 0, len(chunk)*4)
+		for n, game := range chunk {
+			if n > 0 {
+				query.WriteString(", ")
+			}
+			fmt.Fprintf(&query, "($%d, $%d, $%d, $%d)", len(args)+1, len(args)+2, len(args)+3, len(args)+4)
+			args = append(args, steamID, game.AppID, game.Name, game.PlaytimeForever)
+		}
+		// A library can legitimately list the same appid twice; keep the first.
+		query.WriteString(" ON CONFLICT (steam_id, appid) DO NOTHING")
+
+		if _, err := tx.Exec(query.String(), args...); err != nil {
+			return fmt.Errorf("failed to write cached steam library. %w", err)
+		}
+	}
+
+	stampQuery := `
+		INSERT INTO steam_libraries (steam_id, game_count, refreshed_at)
+		VALUES ($1, $2, CURRENT_TIMESTAMP)
+		ON CONFLICT (steam_id) DO UPDATE
+			SET game_count = EXCLUDED.game_count,
+				refreshed_at = EXCLUDED.refreshed_at`
+	if _, err := tx.Exec(stampQuery, steamID, len(games)); err != nil {
+		return fmt.Errorf("failed to stamp cached steam library. %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit cached steam library. %w", err)
+	}
+	return nil
+}
+
+// GetSteamLibrary returns the cached games for a Steam account. An empty result
+// is ambiguous on its own — it means either "never fetched" or "fetched, and
+// the library really is empty" — so pair it with GetSteamLibraryRefreshedAt.
+func GetSteamLibrary(db *sql.DB, steamID string) ([]OwnedGame, error) {
+	query := `
+		SELECT appid, COALESCE(name, ''), playtime_forever
+		FROM steam_owned_games
+		WHERE steam_id = $1`
+	rows, err := db.Query(query, steamID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query cached steam library. %w", err)
+	}
+	defer rows.Close()
+
+	var games []OwnedGame
+	for rows.Next() {
+		var game OwnedGame
+		if err := rows.Scan(&game.AppID, &game.Name, &game.PlaytimeForever); err != nil {
+			return nil, fmt.Errorf("failed to scan cached steam library row. %w", err)
+		}
+		games = append(games, game)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read cached steam library rows. %w", err)
+	}
+
+	return games, nil
+}
+
+// GetSteamLibraryRefreshedAt reports when a library was last pulled from Steam.
+// The bool is false when it has never been fetched, which is what separates a
+// cold cache from a cached-but-empty library.
+func GetSteamLibraryRefreshedAt(db *sql.DB, steamID string) (time.Time, bool, error) {
+	var refreshedAt time.Time
+	err := db.QueryRow(`SELECT refreshed_at FROM steam_libraries WHERE steam_id = $1`, steamID).Scan(&refreshedAt)
+	if err == sql.ErrNoRows {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("failed to query steam library freshness. %w", err)
+	}
+	return refreshedAt, true, nil
 }
 
 type NameHistoryEntry struct {
